@@ -1,8 +1,98 @@
 # CLT/A-DS — Command Line Tool for Arduino (Dual-Screen Edition)
 
-**Languages:** [English](#english) · [한국어](#한국어) · [中文](#中文) · [日本語](#日本語) · [Français](#français)
+**Languages:** [한국어](#한국어) · [English](#english) · [中文](#中文) · [日本語](#日本語) · [Français](#français)
 
 > **Arduino IDE note:** Arduino IDE requires the sketch folder name to match the main `.ino` file name (`clta-ds`). Clone or download this repository into a folder named **`clta-ds`**, then open `clta-ds/clta-ds.ino`. Keep `games.h` in the same folder.
+
+---
+
+## 한국어
+
+> **안내:** 1602A 캐릭터 LCD 특성상(내장 영문 폰트 ROM) 기기 화면의 모든 메뉴·안내 문구는 **영어**로만 표시됩니다.
+
+**CLT/A**의 듀얼 스크린 에디션입니다. **외부 라이브러리 0개**로 동작하는 **Arduino Uno R3**용 경량 커맨드 라인 쉘 및 4종 레트로 게임팩이며, **16×2 LCD 두 개**를 함께 사용합니다. PCF8574 I2C LCD 드라이버, 4비트 병렬 LCD 드라이버, DS1302 RTC 드라이버, 4x4 매트릭스 키패드 스캐너가 모두 내장되어 있습니다.
+
+- **위 화면(메인):** I2C 1602A (`0x27` / `0x3F`, 자동 감지) — CLI 프롬프트, `DIR`, `CMOS` 설정 메뉴, 게임 화면, 경고 메시지
+- **아래 화면(보조):** 16핀 병렬(4비트) 1602A — 실시간 시계/날짜, 입력 모드(`[ABC]` / `[123]`), 키 안내, `DIR`·`CMOS` 헤더, 게임 HUD
+
+### 하드웨어
+- **보드:** Arduino Uno R3 (ATmega328P)
+- **위 화면:** 1602A 16×2 I2C LCD (`0x27` / `0x3F`, 자동 감지)
+- **아래 화면:** 1602A 16×2 LCD, 4비트 병렬 모드 (I2C 백팩 불필요)
+- **RTC:** DS1302 모듈 (배터리 백업 RAM 매직 체크, CMOS 플래그, 배터리 방전 경고)
+- **입력:** 4x4 매트릭스 키패드(피쳐폰 멀티탭 방식) + 시리얼 모니터(115200 baud)
+
+### 배선
+
+**위 화면 — I2C LCD**
+
+| 모듈 | 핀 | Arduino Uno R3 |
+| --- | --- | --- |
+| 1602A I2C LCD (위) | GND / VCC / SDA / SCL | GND / 5V / A4 / A5 |
+
+**아래 화면 — 16핀 LCD (4비트 모드)**
+
+| LCD 핀 | 이름 | 연결 |
+| --- | --- | --- |
+| 1 | VSS | GND |
+| 2 | VDD | 5V |
+| 3 | V0 | GND (또는 10k 가변저항 가운데 핀으로 대비 조절) |
+| 4 | RS | **D5** (DS1302 CLK와 공유) |
+| 5 | RW | GND |
+| 6 | E | D2 |
+| 7 | D0 | NC |
+| 8 | D1 | NC |
+| 9 | D2 | NC |
+| 10 | D3 | NC |
+| 11 | D4 | A0 |
+| 12 | D5 | A1 |
+| 13 | D6 | A2 |
+| 14 | D7 | A3 |
+| 15 | A (백라이트 +) | 5V (220Ω 저항 권장) |
+| 16 | K (백라이트 −) | GND |
+
+**RTC 및 키패드**
+
+| 모듈 | 핀 | Arduino Uno R3 |
+| --- | --- | --- |
+| DS1302 RTC | VCC / GND / RST / DAT / CLK | 5V / GND / D3 / D4 / **D5** (공유) |
+| 4x4 키패드 | C4 / C3 / C2 / C1 | D13 / D12 / D11 / D10 |
+| 4x4 키패드 | R1 / R2 / R3 / R4 | D9 / D8 / D7 / D6 |
+
+### D5 핀 공유 (추가 칩 없음)
+
+`D5`는 DS1302 `CLK`와 아래 화면 LCD의 `RS`가 안전하게 공유합니다.
+
+- 아래 LCD에 쓸 때는 `RTC_RST`(D3)를 `LOW`로 유지하므로 DS1302가 `CLK`를 무시합니다.
+- RTC에 접근할 때는 `LCD2_E`(D2)를 `LOW`로 유지하므로 아래 LCD가 `RS`와 `D4`~`D7`을 무시합니다.
+
+### 명령어
+- `VER`, `HELP`, `DIR`, `TYPE`, `MEM`, `ECHO <메시지>`, `CLS`, `CMOS` (`BIOS`), `SHUTDOWN`
+- `DATE`, `TIME`, `SETDATE YYYY-MM-DD [HH:MM:SS]`, `SETTIME HH:MM[:SS]`, `RTCFIX <초>`, `RTCMON ON|OFF`
+- **게임:** `DINO`, `RACE`, `REACT`, `GUESS`
+
+### CMOS 설정 메뉴 (`CMOS` / `BIOS`)
+DS1302 배터리 백업 RAM에 저장되는 6개 항목:
+
+1. Backlight `ON` / `OFF`
+2. Clock Fmt `12H` / `24H`
+3. Boot View `CLI` / `CLK`
+4. `RTCMON` `ON` / `OFF` (시리얼 모니터 실시간 시계)
+5. Date — `YYYYMMDD` 8자리 입력 후 `#`로 저장
+6. Time — `HHMMSS` 6자리 입력 후 `#`로 저장
+
+`A`/`#`로 항목 전환, `D`(`S16`)로 다음 항목, `B`(`S8`)로 지우기/나가기, `C`(`S12`)로 메뉴 닫기입니다.
+
+### 경고
+- 부팅 시 DS1302 시계가 유효하지 않으면 위 화면에 `Warning!`과 함께 `The CMOS Battery is dead.`가 스크롤되고, 아래 화면에는 `CLT/A-DS BIOS` / `CMOS Check FAIL`이 표시됩니다. 이후 컴파일 시각으로 시간을 복구합니다.
+- 동작 중 RTC가 비정상 값을 읽으면 아래 화면에 `--/--`와 함께 `CMOS DEAD` → `CHK LINE` → `CHK BTR`이 1초 간격으로 순환 표시됩니다.
+
+### 참고
+- `SHUTDOWN`은 두 화면에 종료 과정을 표시하고 위 화면 백라이트를 끈 뒤 `Now It's safe to turn off your CLT/A`를 보여줍니다.
+- 화면의 키 안내는 실제 키패드 번호 `S1`~`S16` 기준입니다 (예: `S6` = 위/점프, `S10` = 아래, `S12` = 종료/CLS, `S15` = Enter, `S16` = 확인/다음).
+
+### 만든 사람들
+코드와 문서: **Bulgogi-Pizza (Pickle AI)** · 하드웨어 설계 및 테스트: **LeeTS_GH** (하드웨어 테스터).
 
 ---
 
@@ -94,95 +184,9 @@ Code and documentation: **Bulgogi-Pizza (Pickle AI)** · Hardware design and tes
 
 ---
 
-## 한국어
-
-**CLT/A**의 듀얼 스크린 에디션입니다. **외부 라이브러리 0개**로 동작하는 **Arduino Uno R3**용 경량 커맨드 라인 쉘 및 4종 레트로 게임팩이며, **16×2 LCD 두 개**를 함께 사용합니다. PCF8574 I2C LCD 드라이버, 4비트 병렬 LCD 드라이버, DS1302 RTC 드라이버, 4x4 매트릭스 키패드 스캐너가 모두 내장되어 있습니다.
-
-- **위 화면(메인):** I2C 1602A (`0x27` / `0x3F`, 자동 감지) — CLI 프롬프트, `DIR`, `CMOS` 설정 메뉴, 게임 화면, 경고 메시지
-- **아래 화면(보조):** 16핀 병렬(4비트) 1602A — 실시간 시계/날짜, 입력 모드(`[ABC]` / `[123]`), 키 안내, `DIR`·`CMOS` 헤더, 게임 HUD
-
-### 하드웨어
-- **보드:** Arduino Uno R3 (ATmega328P)
-- **위 화면:** 1602A 16×2 I2C LCD (`0x27` / `0x3F`, 자동 감지)
-- **아래 화면:** 1602A 16×2 LCD, 4비트 병렬 모드 (I2C 백팩 불필요)
-- **RTC:** DS1302 모듈 (배터리 백업 RAM 매직 체크, CMOS 플래그, 배터리 방전 경고)
-- **입력:** 4x4 매트릭스 키패드(피쳐폰 멀티탭 방식) + 시리얼 모니터(115200 baud)
-
-### 배선
-
-**위 화면 — I2C LCD**
-
-| 모듈 | 핀 | Arduino Uno R3 |
-| --- | --- | --- |
-| 1602A I2C LCD (위) | GND / VCC / SDA / SCL | GND / 5V / A4 / A5 |
-
-**아래 화면 — 16핀 LCD (4비트 모드)**
-
-| LCD 핀 | 이름 | 연결 |
-| --- | --- | --- |
-| 1 | VSS | GND |
-| 2 | VDD | 5V |
-| 3 | V0 | GND (또는 10k 가변저항 가운데 핀으로 대비 조절) |
-| 4 | RS | **D5** (DS1302 CLK와 공유) |
-| 5 | RW | GND |
-| 6 | E | D2 |
-| 7 | D0 | NC |
-| 8 | D1 | NC |
-| 9 | D2 | NC |
-| 10 | D3 | NC |
-| 11 | D4 | A0 |
-| 12 | D5 | A1 |
-| 13 | D6 | A2 |
-| 14 | D7 | A3 |
-| 15 | A (백라이트 +) | 5V (220Ω 저항 권장) |
-| 16 | K (백라이트 −) | GND |
-
-**RTC 및 키패드**
-
-| 모듈 | 핀 | Arduino Uno R3 |
-| --- | --- | --- |
-| DS1302 RTC | VCC / GND / RST / DAT / CLK | 5V / GND / D3 / D4 / **D5** (공유) |
-| 4x4 키패드 | C4 / C3 / C2 / C1 | D13 / D12 / D11 / D10 |
-| 4x4 키패드 | R1 / R2 / R3 / R4 | D9 / D8 / D7 / D6 |
-
-### D5 핀 공유 (추가 칩 없음)
-
-`D5`는 DS1302 `CLK`와 아래 화면 LCD의 `RS`가 안전하게 공유합니다.
-
-- 아래 LCD에 쓸 때는 `RTC_RST`(D3)를 `LOW`로 유지하므로 DS1302가 `CLK`를 무시합니다.
-- RTC에 접근할 때는 `LCD2_E`(D2)를 `LOW`로 유지하므로 아래 LCD가 `RS`와 `D4`~`D7`을 무시합니다.
-
-### 명령어
-- `VER`, `HELP`, `DIR`, `TYPE`, `MEM`, `ECHO <메시지>`, `CLS`, `CMOS` (`BIOS`), `SHUTDOWN`
-- `DATE`, `TIME`, `SETDATE YYYY-MM-DD [HH:MM:SS]`, `SETTIME HH:MM[:SS]`, `RTCFIX <초>`, `RTCMON ON|OFF`
-- **게임:** `DINO`, `RACE`, `REACT`, `GUESS`
-
-### CMOS 설정 메뉴 (`CMOS` / `BIOS`)
-DS1302 배터리 백업 RAM에 저장되는 6개 항목:
-
-1. Backlight `ON` / `OFF`
-2. Clock Fmt `12H` / `24H`
-3. Boot View `CLI` / `CLK`
-4. `RTCMON` `ON` / `OFF` (시리얼 모니터 실시간 시계)
-5. Date — `YYYYMMDD` 8자리 입력 후 `#`로 저장
-6. Time — `HHMMSS` 6자리 입력 후 `#`로 저장
-
-`A`/`#`로 항목 전환, `D`(`S16`)로 다음 항목, `B`(`S8`)로 지우기/나가기, `C`(`S12`)로 메뉴 닫기입니다.
-
-### 경고
-- 부팅 시 DS1302 시계가 유효하지 않으면 위 화면에 `Warning!`과 함께 `The CMOS Battery is dead.`가 스크롤되고, 아래 화면에는 `CLT/A-DS BIOS` / `CMOS Check FAIL`이 표시됩니다. 이후 컴파일 시각으로 시간을 복구합니다.
-- 동작 중 RTC가 비정상 값을 읽으면 아래 화면에 `--/--`와 함께 `CMOS DEAD` → `CHK LINE` → `CHK BTR`이 1초 간격으로 순환 표시됩니다.
-
-### 참고
-- `SHUTDOWN`은 두 화면에 종료 과정을 표시하고 위 화면 백라이트를 끈 뒤 `Now It's safe to turn off your CLT/A`를 보여줍니다.
-- 화면의 키 안내는 실제 키패드 번호 `S1`~`S16` 기준입니다 (예: `S6` = 위/점프, `S10` = 아래, `S12` = 종료/CLS, `S15` = Enter, `S16` = 확인/다음).
-
-### 만든 사람들
-코드와 문서: **Bulgogi-Pizza (Pickle AI)** · 하드웨어 설계 및 테스트: **LeeTS_GH** (하드웨어 테스터).
-
----
-
 ## 中文
+
+> **说明：** 由于 1602A 字符型 LCD 的硬件限制（仅内置英文字库 ROM），设备屏幕上的所有菜单与提示信息均**仅以英文显示**。
 
 **CLT/A** 的双屏版：适用于 **Arduino Uno R3** 的轻量级独立命令行 Shell 与 4 合 1 复古游戏包，使用**两块 16×2 LCD**，**零外部库依赖**（内置 PCF8574 I2C LCD 驱动、4 位并行 LCD 驱动、DS1302 RTC 驱动及 4x4 矩阵键盘扫描）。
 
@@ -272,6 +276,8 @@ DS1302 배터리 백업 RAM에 저장되는 6개 항목:
 
 ## 日本語
 
+> **注意：** 1602A キャラクタ LCD の仕様上（内蔵フォント ROM が英数字のみ）、画面上のメニュー・案内はすべて**英語のみ**で表示されます。
+
 **CLT/A** のデュアルスクリーン版です。**外部ライブラリ不要**で動作する **Arduino Uno R3** 向けの軽量スタンドアロン CLI シェル＆4種レトロゲームパックで、**16×2 LCD を 2 枚**使います（PCF8574 I2C LCD ドライバ・4ビットパラレル LCD ドライバ・DS1302 RTC ドライバ・4x4 マトリクスキーパッドを内蔵）。
 
 - **上画面（メイン）:** I2C 1602A（`0x27` / `0x3F`、自動検出）— CLI プロンプト、`DIR`、`CMOS` 設定メニュー、ゲーム画面、警告メッセージ。
@@ -359,6 +365,8 @@ DS1302 のバッテリバックアップ RAM に保存される 6 項目：
 ---
 
 ## Français
+
+> **Remarque :** En raison des limitations matérielles de l'écran LCD alphanumérique 1602A (ROM de polices latines uniquement), tous les menus et messages à l'écran sont affichés **en anglais uniquement**.
 
 Édition double écran de **CLT/A** : un interpréteur de commandes (CLI) léger et autonome accompagné de 4 mini-jeux rétro pour **Arduino Uno R3**, avec **deux écrans 16×2** et **sans aucune bibliothèque externe** (pilotes PCF8574 I2C LCD, LCD parallèle 4 bits, DS1302 RTC et clavier matriciel 4x4 intégrés).
 
