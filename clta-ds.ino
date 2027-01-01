@@ -1,6 +1,7 @@
 /*
  * =========================================================================
- *  CLT/A-DS — Dual-Screen Command Line Tool for Arduino (v1.0-DS)
+ *  CLT/A-DS — Dual-Screen Command Line Tool for Arduino
+ *              (v1.1, DS1302 edition)
  *  Arduino Uno R3 + Dual 1602A LCDs (I2C Top + 16-pin Parallel Bottom)
  *  + DS1302 RTC + 4x4 Matrix Keypad (ZERO extra chips!)
  * =========================================================================
@@ -20,6 +21,34 @@
  *      Pin 8 D1  -> (NC)       Pin 14 D7 -> A3
  *      Pin 15 A  -> 5V (220ohm resistor recommended)
  *      Pin 16 K  -> GND
+ *
+ *  v1.1 (same upgrade set as single-screen CLT/A v1.1):
+ *  - games split into games.h / games.cpp; NO String class anywhere
+ *    (fixed char buffers: input line char[41], LCD lines char[17])
+ *  - millis() backup clock: keeps ticking if the DS1302 drops out and
+ *    restores a reset RTC.  While running on the backup the SUB top line
+ *    cycles CMOS DEAD / CHK LINE / CHK BTR every 3500 ms (no MM/DD) and
+ *    the bottom line keeps showing the backup time.
+ *  - 250 ms real-time I2C LCD (TOP screen) presence probe + auto re-init
+ *    when the LCD is plugged back in (the SUB 16-pin LCD is parallel and
+ *    cannot be probed).
+ *  - CMOS DATE/TIME save fix: the millis() backup is always synced, even
+ *    with the DS1302 unplugged (bad values sanitised to 2027-01-01 00:00:00)
+ *  - Temporary night mode: SLEEP / DARK / DIM switch the TOP backlight OFF
+ *    and blank the SUB display (its backlight is hard-wired to 5V); any
+ *    keypad key wakes without typing; WAKE / LIGHT also wakes.
+ *  - LED ON / LED OFF are accepted but report "Not fitted": CLT/A-DS uses
+ *    every GPIO (D2..D13 keypad/LCD/RTC, A0..A3 16-pin LCD data, A4/A5 I2C)
+ *    so there are NO free pins for the RGB status LED of CLT/A v1.1.
+ *    (The DS3231 edition in ds3231/ frees D3/D4 only — D5 stays LCD2 RS —
+ *    still 2 pins, one short of an RGB module, so the LED is omitted on
+ *    both editions to keep the 16-pin LCD wiring unchanged.)
+ *  - SHUTDOWN: non-blocking marquee shown on the SUB screen (still lit after
+ *    the TOP backlight goes off); restart with RESET or power cycle.
+ *  - DS3231 (I2C 0x68) edition: see ds3231/ (clta_ds_ds3231.ino + games.*)
+ *
+ *  KEY MAP: S4(A)=ABC/123 toggle, S8(B)=DEL, S12(C)=CLS/Exit,
+ *           S15(#)=Enter/confirm, S16(D)=next item/redraw line.
  * =========================================================================
  */
 
@@ -41,6 +70,11 @@ const uint8_t LCD2_D7 = A3;
 const uint8_t ROW_PINS[4] = { 9, 8, 7, 6 };      // R1..R4 (D9..D6)
 const uint8_t COL_PINS[4] = { 10, 11, 12, 13 };  // C1..C4 (D10..D13)
 
+// Forward declarations for functions used before their definition
+char scanKeypadEdge();
+bool rtcCheckMagic();
+bool rtcIsRunning();
+
 // =========================================================================
 //  1A) TOP Screen — Direct PCF8574 I2C 1602A LCD (A4/A5)
 // =========================================================================
@@ -49,6 +83,8 @@ const uint8_t LCD_BACKLIGHT = 0x08;
 const uint8_t LCD_ENABLE    = 0x04;
 const uint8_t LCD_RS        = 0x01;
 bool lcdBacklightOn = true;
+bool lcdPresent = false;          // TOP I2C LCD ACKed on the last probe
+bool tempDarkMode = false;        // temporary night mode (SLEEP/DARK/DIM)
 
 void lcdExpanderWrite(uint8_t data) {
   Wire.beginTransmission(lcdAddr);
@@ -75,7 +111,9 @@ void lcdTopSend(uint8_t value, uint8_t mode) {
 
 void lcdTopCommand(uint8_t cmd) {
   lcdTopSend(cmd, 0);
-  if (cmd == 0x01 || cmd == 0x02) delayMicroseconds(2000);
+  // HD44780: clear display (0x01) takes up to 1.52 ms, return home (0x02)
+  // 1.64 ms. delay(3) leaves a comfortable margin.
+  if (cmd == 0x01 || cmd == 0x02) delay(3);
 }
 
 void lcdTopChar(uint8_t ch) {
@@ -91,8 +129,12 @@ uint8_t lcdDetectAddress() {
   uint8_t candidates[2] = { 0x27, 0x3F };
   for (uint8_t i = 0; i < 2; i++) {
     Wire.beginTransmission(candidates[i]);
-    if (Wire.endTransmission() == 0) return candidates[i];
+    if (Wire.endTransmission() == 0) {
+      lcdPresent = true;
+      return candidates[i];
+    }
   }
+  lcdPresent = false;
   return 0x27;
 }
 
@@ -112,10 +154,11 @@ void lcdTopInit() {
   lcdTopCommand(0x06);
 }
 
+// Both buffers are char[17] = 16 visible columns + NUL, checked on every use.
 void lcdTopShowLines(const char *top, const char *bot) {
   char t[17], b[17];
-  snprintf(t, sizeof(t), "%-16.16s", top);
-  snprintf(b, sizeof(b), "%-16.16s", bot);
+  snprintf_P(t, sizeof(t), PSTR("%-16.16s"), top);
+  snprintf_P(b, sizeof(b), PSTR("%-16.16s"), bot);
   lcdTopSetCursor(0, 0);
   for (uint8_t i = 0; i < 16; i++) lcdTopChar((uint8_t)t[i]);
   lcdTopSetCursor(0, 1);
@@ -145,7 +188,7 @@ void lcd2WriteNibble(uint8_t nibble) {
 }
 
 void lcd2Send(uint8_t value, uint8_t rs) {
-  digitalWrite(RTC_RST, LOW); // keep DS1302 deselected!
+  digitalWrite(RTC_RST, LOW); // keep DS1302 deselected (D5 = CLK/RS shared)!
   digitalWrite(LCD2_RS, rs);
   lcd2WriteNibble(value >> 4);
   lcd2WriteNibble(value & 0x0F);
@@ -153,7 +196,7 @@ void lcd2Send(uint8_t value, uint8_t rs) {
 
 void lcd2Command(uint8_t cmd) {
   lcd2Send(cmd, LOW);
-  if (cmd == 0x01 || cmd == 0x02) delayMicroseconds(2000);
+  if (cmd == 0x01 || cmd == 0x02) delay(3);
 }
 
 void lcd2Char(uint8_t ch) {
@@ -190,12 +233,19 @@ void lcd2Init() {
 
 void lcdSubShowLines(const char *top, const char *bot) {
   char t[17], b[17];
-  snprintf(t, sizeof(t), "%-16.16s", top);
-  snprintf(b, sizeof(b), "%-16.16s", bot);
+  snprintf_P(t, sizeof(t), PSTR("%-16.16s"), top);
+  snprintf_P(b, sizeof(b), PSTR("%-16.16s"), bot);
   lcd2SetCursor(0, 0);
   for (uint8_t i = 0; i < 16; i++) lcd2Char((uint8_t)t[i]);
   lcd2SetCursor(0, 1);
   for (uint8_t i = 0; i < 16; i++) lcd2Char((uint8_t)b[i]);
+}
+
+void lcdSubShowLinesP(const __FlashStringHelper *top, const char *bot) {
+  char t[17];
+  strncpy_P(t, (const char *)top, 16);
+  t[16] = '\0';
+  lcdSubShowLines(t, bot);
 }
 
 void lcdSubShowLinesPP(const __FlashStringHelper *top, const __FlashStringHelper *bot) {
@@ -205,7 +255,7 @@ void lcdSubShowLinesPP(const __FlashStringHelper *top, const __FlashStringHelper
   lcdSubShowLines(t, b);
 }
 
-// Default MAIN interactive output goes to crisp I2C LCD (TOP Screen)
+// Default MAIN interactive output goes to the crisp I2C LCD (TOP Screen)
 void lcdShowLines(const char *top, const char *bot) {
   lcdTopShowLines(top, bot);
 }
@@ -226,7 +276,7 @@ void lcdShowLinesPP(const __FlashStringHelper *top, const __FlashStringHelper *b
 
 // =========================================================================
 //  2) Built-in DS1302 RTC driver (global vars for IDE compatibility)
-//     (Keeps LCD2_E=LOW so Bottom LCD ignores shared D5=CLK/RS!)
+//     (Keeps LCD2_E=LOW so the Bottom LCD ignores shared D5=CLK/RS!)
 // =========================================================================
 uint16_t rtcYear  = 2026;
 uint8_t  rtcMonth = 12;
@@ -238,6 +288,85 @@ uint8_t  rtcSec   = 0;
 static inline uint8_t bcdToDec(uint8_t b) { return ((b >> 4) * 10) + (b & 0x0F); }
 static inline uint8_t decToBcd(uint8_t d) { return ((d / 10) << 4) | (d % 10); }
 
+bool rtcTimeValid() {
+  return rtcHour < 24 && rtcMin < 60 && rtcSec < 60;
+}
+
+bool rtcDateValid(uint16_t y, uint8_t mo, uint8_t d) {
+  return y >= 2000 && y <= 2099 && mo >= 1 && mo <= 12 && d >= 1 && d <= 31;
+}
+
+// =========================================================================
+//  2b) millis() backup clock
+//  Once a valid DS1302 time has been seen (read or written), the clock keeps
+//  running from millis() if the DS1302 drops off the bus, until it answers
+//  again.  Global state = 13 bytes of SRAM.
+// =========================================================================
+bool swHasSync = false;           // valid DS1302 time read, or set by SETDATE/SETTIME/RTCFIX/CMOS
+bool rtcFallbackActive = false;   // DS1302 not answering: running on the millis() backup
+uint16_t swYear = 2026;
+uint8_t swMonth = 12, swDay = 31, swHour = 0, swMin = 0, swSec = 0;
+unsigned long swSyncedAtMs = 0;   // millis() when swYear..swSec was exact (wrap-safe diffs)
+
+bool isLeapYear(uint16_t y) {
+  return (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+}
+
+uint8_t daysInMonth(uint16_t y, uint8_t mo) {
+  static const uint8_t dm[12] PROGMEM = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+  if (mo < 1 || mo > 12) return 31;
+  uint8_t d = pgm_read_byte(&dm[mo - 1]);
+  if (mo == 2 && isLeapYear(y)) d = 29;
+  return d;
+}
+
+// Copies the current rtcYear..rtcSec into the millis() backup (after a sane
+// DS1302 read, or after SETDATE/SETTIME/RTCFIX/CMOS wrote a new time).
+void swSyncFromCurrent() {
+  swYear = rtcYear; swMonth = rtcMonth; swDay = rtcDay;
+  swHour = rtcHour; swMin = rtcMin; swSec = rtcSec;
+  swSyncedAtMs = millis();
+  swHasSync = true;
+  rtcFallbackActive = false;
+}
+
+// Advances swYear..swSec by `secs` seconds (Gregorian calendar, leap years).
+void swAddSeconds(unsigned long secs) {
+  unsigned long days = secs / 86400UL;
+  unsigned long tod = (unsigned long)swHour * 3600UL + (unsigned long)swMin * 60UL +
+                      (unsigned long)swSec + (secs % 86400UL);
+  days += tod / 86400UL;
+  tod %= 86400UL;
+  swHour = (uint8_t)(tod / 3600UL);
+  swMin  = (uint8_t)((tod % 3600UL) / 60UL);
+  swSec  = (uint8_t)(tod % 60UL);
+  while (days > 0) {
+    uint8_t left = (uint8_t)(daysInMonth(swYear, swMonth) - swDay);
+    if (days <= left) { swDay = (uint8_t)(swDay + days); break; }
+    days -= (unsigned long)left + 1UL;
+    swDay = 1;
+    if (++swMonth > 12) {
+      swMonth = 1;
+      if (++swYear > 2099) swYear = 2000;
+    }
+  }
+}
+
+// Brings the backup up to "now" (whole seconds only) and fills rtcYear..rtcSec.
+void swAdvanceAndFill() {
+  unsigned long elapsed = (unsigned long)(millis() - swSyncedAtMs) / 1000UL;
+  if (elapsed > 0) {
+    swAddSeconds(elapsed);
+    swSyncedAtMs += elapsed * 1000UL;   // keeps the sub-second remainder
+  }
+  rtcYear = swYear; rtcMonth = swMonth; rtcDay = swDay;
+  rtcHour = swHour; rtcMin = swMin; rtcSec = swSec;
+}
+
+// Writes one byte LSB-first. DS1302 latches data on the rising edge of CLK;
+// every bit finishes with CLK LOW so the bus is always left in a known state.
+// NOTE: D5 (CLK) is shared with LCD2_RS — callers hold LCD2_E LOW so the
+// bottom LCD ignores these CLK pulses.
 void rtcWriteByte(uint8_t value) {
   pinMode(RTC_DAT, OUTPUT);
   for (uint8_t i = 0; i < 8; i++) {
@@ -245,11 +374,10 @@ void rtcWriteByte(uint8_t value) {
     delayMicroseconds(5);
     digitalWrite(RTC_CLK, HIGH);
     delayMicroseconds(5);
-    if (i < 7) {
-      digitalWrite(RTC_CLK, LOW);
-      delayMicroseconds(5);
-    }
+    digitalWrite(RTC_CLK, LOW);
+    delayMicroseconds(5);
   }
+  digitalWrite(RTC_CLK, LOW); // explicit guarantee after the last bit
 }
 
 uint8_t rtcReadByte() {
@@ -267,7 +395,7 @@ uint8_t rtcReadByte() {
 }
 
 void rtcWriteReg(uint8_t cmd, uint8_t data) {
-  digitalWrite(LCD2_E, LOW); // keep LCD2 deselected!
+  digitalWrite(LCD2_E, LOW); // keep Bottom LCD deselected while D5 toggles!
   digitalWrite(RTC_RST, LOW);
   digitalWrite(RTC_CLK, LOW);
   delayMicroseconds(5);
@@ -284,7 +412,7 @@ void rtcWriteReg(uint8_t cmd, uint8_t data) {
 }
 
 uint8_t rtcReadReg(uint8_t cmd) {
-  digitalWrite(LCD2_E, LOW); // keep LCD2 deselected!
+  digitalWrite(LCD2_E, LOW); // keep Bottom LCD deselected while D5 toggles!
   digitalWrite(RTC_RST, LOW);
   digitalWrite(RTC_CLK, LOW);
   delayMicroseconds(5);
@@ -310,54 +438,110 @@ void rtcInit() {
   digitalWrite(RTC_CLK, LOW);
 }
 
-void rtcSetTime(uint16_t y, uint8_t mo, uint8_t d, uint8_t h, uint8_t mi, uint8_t s) {
-  rtcWriteReg(0x8E, 0x00);
-  rtcWriteReg(0x80, decToBcd(s) & 0x7F);
+// Writes the DS1302 clock registers in 24-hour mode.
+//   0x80 seconds: bit7 = CH (clock halt) -> written as 0 so the oscillator runs
+//   0x82 minutes: BCD 00..59
+//   0x84 hours  : bit7 = 12/24 select -> ALWAYS 0 = 24H mode (BCD 00..23 in bits 5..0;
+//                 bit7=1 would select 12H mode where bit5 = PM, bits 4..0 = 01..12)
+//   0x86 day / 0x88 month / 0x8C year: BCD
+// Out-of-range values are rejected (returns false) instead of being masked
+// into garbage BCD digits.
+bool rtcSetTime(uint16_t y, uint8_t mo, uint8_t d, uint8_t h, uint8_t mi, uint8_t s) {
+  if (mo < 1 || mo > 12) return false;
+  if (d < 1 || d > 31) return false;
+  if (h > 23) return false;
+  if (mi > 59 || s > 59) return false;
+  uint16_t yy = (y >= 2000) ? (uint16_t)(y - 2000) : y;
+  if (yy > 99) return false;
+
+  rtcWriteReg(0x8E, 0x00); // disable write protect
+  rtcWriteReg(0x80, decToBcd(s) & 0x7F);          // CH=0 (run), BCD seconds
   rtcWriteReg(0x82, decToBcd(mi) & 0x7F);
-  rtcWriteReg(0x84, decToBcd(h) & 0x3F);
+  rtcWriteReg(0x84, decToBcd(h) & 0x3F);          // bit7=0 -> 24H mode
   rtcWriteReg(0x86, decToBcd(d) & 0x3F);
   rtcWriteReg(0x88, decToBcd(mo) & 0x1F);
-  rtcWriteReg(0x8C, decToBcd(y >= 2000 ? y - 2000 : y));
-  rtcWriteReg(0x8E, 0x80);
+  rtcWriteReg(0x8C, decToBcd((uint8_t)yy) & 0x7F);
+  rtcWriteReg(0x8E, 0x80); // enable write protect
+  // Keep the cached fields in step with what was written (the backup itself is
+  // refreshed by the callers that accept a new time: SETDATE/SETTIME/RTCFIX/CMOS).
+  rtcYear = (uint16_t)(2000 + yy); rtcMonth = mo; rtcDay = d;
+  rtcHour = h; rtcMin = mi; rtcSec = s;
+  Serial.print(F("[RTC SET] 0x84 wrote=0x"));
+  Serial.print(decToBcd(h) & 0x3F, HEX);
+  Serial.print(F(" read=0x"));
+  Serial.println(rtcReadReg(0x84), HEX);
+  return true;
 }
 
+// Reads the DS1302 clock into rtcYear/Month/Day/Hour/Min/Sec.
+//   0x84 hours: bit7 = 12/24 select. 0 -> 24H mode (BCD 00..23, bits 5..0);
+//                1 -> 12H mode (bit5 = PM, bits 4..0 = BCD 01..12) converted to 0..23.
+//   0x80 seconds: bit7 = CH (clock halt); CH=1 means the clock is stopped (see rtcIsRunning).
+// Read values are NOT clamped here; rtcTimeValid() / rtcDateValid() check them
+// (hour 0..23, min/sec 0..59, month 1..12, day 1..31) before use.
 void rtcReadNow() {
   rtcSec   = bcdToDec(rtcReadReg(0x80) & 0x7F);
   rtcMin   = bcdToDec(rtcReadReg(0x82) & 0x7F);
   uint8_t rawH = rtcReadReg(0x84);
   if (rawH & 0x80) {
+    // 12-hour mode: bit7=1, bit5=PM, bits 4..0 = hour 01..12
     uint8_t hr12 = bcdToDec(rawH & 0x1F);
     bool pm = (rawH & 0x20) != 0;
     if (pm && hr12 < 12) hr12 += 12;
     if (!pm && hr12 == 12) hr12 = 0;
     rtcHour = hr12;
   } else {
+    // 24-hour mode: bit7=0, bits 5..0 = BCD hour 00..23
     rtcHour = bcdToDec(rawH & 0x3F);
   }
   rtcDay   = bcdToDec(rtcReadReg(0x86) & 0x3F);
   rtcMonth = bcdToDec(rtcReadReg(0x88) & 0x1F);
   rtcYear  = 2000 + bcdToDec(rtcReadReg(0x8C));
+
+  // ---- millis() backup clock ----
+  bool regsValid = rtcDateValid(rtcYear, rtcMonth, rtcDay) && rtcTimeValid();
+  if (regsValid && rtcYear >= 2025) {
+    // DS1302 answered with a sane running time (also the reconnect case).
+    rtcFallbackActive = false;
+    swSyncFromCurrent();
+  } else if (swHasSync && regsValid &&
+             (rtcYear < 2025 || !rtcCheckMagic() || !rtcIsRunning())) {
+    // DS1302 answers but was reset (battery lost): push the backup time back in.
+    // (A silent 0xFF bus reads 2165-25-45, which fails regsValid above and is
+    //  handled by the fallback branch instead.)
+    swAdvanceAndFill();
+    if (rtcSetTime(rtcYear, rtcMonth, rtcDay, rtcHour, rtcMin, rtcSec)) {
+      swSyncFromCurrent();
+      rtcWriteMagic();
+    }
+  } else if (swHasSync) {
+    // DS1302 silent / garbage: keep the clock alive from millis().
+    rtcFallbackActive = true;
+    swAdvanceAndFill();
+  }
 }
 
 bool rtcIsRunning() { return (rtcReadReg(0x80) & 0x80) == 0; }
 
-// DS1302 battery-backed RAM magic (0xC0 / 0xC2) & CMOS flags (0xC4)
+// DS1302 battery-backed RAM magic signature (0xC0 / 0xC2) & CMOS flags (0xC4)
 const uint8_t CMOS_REG_FLAGS = 0xC4;
-const uint8_t CMOS_FLAG_BL   = 0x01;
-const uint8_t CMOS_FLAG_12H  = 0x02;
-const uint8_t CMOS_FLAG_BOOT = 0x04;
-const uint8_t CMOS_FLAG_MON  = 0x08;
+const uint8_t CMOS_FLAG_BL   = 0x01; // 1 = LCD backlight ON
+const uint8_t CMOS_FLAG_12H  = 0x02; // 1 = 12-hour clock
+const uint8_t CMOS_FLAG_BOOT = 0x04; // 1 = Boot to prompt (0 = clock)
+const uint8_t CMOS_FLAG_MON  = 0x08; // 1 = Serial live clock ON
 const uint8_t CMOS_DEFAULT   = CMOS_FLAG_BL;
 
 uint8_t cmosFlags = CMOS_DEFAULT;
 
-bool rtcCheckMagic() { return (rtcReadReg(0xC0) == 0xA5) && (rtcReadReg(0xC2) == 0x5A); }
+bool rtcCheckMagic() {
+  return (rtcReadReg(0xC0) == 0xA5) && (rtcReadReg(0xC2) == 0x5A);
+}
 
 void rtcWriteMagic() {
-  rtcWriteReg(0x8E, 0x00);
+  rtcWriteReg(0x8E, 0x00); // disable write protect
   rtcWriteReg(0xC0, 0xA5);
   rtcWriteReg(0xC2, 0x5A);
-  rtcWriteReg(0x8E, 0x80);
+  rtcWriteReg(0x8E, 0x80); // enable write protect
 }
 
 void cmosLoad() {
@@ -373,35 +557,60 @@ void cmosSave() {
   lcdExpanderWrite(0x00);
 }
 
+// Scrolling "CMOS Battery is dead." warning shown on boot when the RTC lost power.
+//  - Never blocks forever: at most CMOS_WARN_MAX_PASSES scroll passes.
+//  - Any keypad key press skips the rest immediately.
+//  - TOP (I2C): "Warning!" + scrolling message; SUB: "CLT/A-DS BIOS" / "CMOS Check FAIL".
+const uint8_t  CMOS_WARN_MAX_PASSES = 2;
+const uint16_t CMOS_WARN_STEP_MS    = 200;
+
 void showCmosBatteryWarning() {
   static const char msg[] PROGMEM = "The CMOS Battery is dead.";
   const int len = sizeof(msg) - 1;
   char win[17];
   Serial.println(F("Warning! The CMOS Battery is dead."));
   lcdSubShowLinesPP(F("CLT/A-DS BIOS"), F("CMOS Check FAIL"));
-  for (int pos = -4; pos <= len - 12; pos++) {
-    for (int i = 0; i < 16; i++) {
-      int idx = pos + i;
-      win[i] = (idx >= 0 && idx < len) ? (char)pgm_read_byte(&msg[idx]) : ' ';
+  bool skipped = false;
+  for (uint8_t pass = 0; pass < CMOS_WARN_MAX_PASSES && !skipped; pass++) {
+    // Pad 4 spaces on each side so the scroll starts and ends cleanly
+    for (int pos = -4; pos <= len - 12; pos++) {
+      if (scanKeypadEdge() != 0) { skipped = true; break; } // any key = skip
+      for (int i = 0; i < 16; i++) {
+        int idx = pos + i;
+        win[i] = (idx >= 0 && idx < len) ? (char)pgm_read_byte(&msg[idx]) : ' ';
+      }
+      win[16] = '\0';
+      lcdShowLinesP(F("Warning!"), win);
+      delay(CMOS_WARN_STEP_MS);
     }
-    win[16] = '\0';
-    lcdShowLinesP(F("Warning!"), win);
-    delay(260);
   }
-  delay(400);
+  if (skipped) Serial.println(F("[WARN] Skipped by key press."));
 }
 
 void rtcSetFromCompileTime() {
-  const char *months = "JanFebMarAprMayJunJulAugSepOctNovDec";
+  static const char months[] PROGMEM = "JanFebMarAprMayJunJulAugSepOctNovDec";
   char monStr[4] = { __DATE__[0], __DATE__[1], __DATE__[2], '\0' };
-  const char *p = strstr(months, monStr);
+  const char *p = strstr_P(months, monStr);
   uint8_t mo = p ? ((p - months) / 3) + 1 : 1;
   uint8_t d  = atoi(__DATE__ + 4);
   uint16_t y = atoi(__DATE__ + 7);
   uint8_t h  = atoi(__TIME__);
   uint8_t mi = atoi(__TIME__ + 3);
   uint8_t s  = atoi(__TIME__ + 6);
-  rtcSetTime(y, mo, d, h, mi, s);
+  rtcSetTime(y, mo, d, h, mi, s);  // compile-time values are always in range
+}
+
+// Mixed seed for randomSeed(): micros() + millis() + RTC fields
+// (rtcSec/rtcMin/rtcHour/rtcDay/rtcMonth). Used by the games.
+// A0 is a SUB LCD data pin on CLT/A-DS, so no analogRead(A0) noise here.
+uint32_t cltaRandomSeed() {
+  rtcReadNow();
+  uint32_t seed = (uint32_t)micros();
+  seed = seed * 31UL + (uint32_t)millis();
+  seed = seed * 31UL + (uint32_t)rtcSec;
+  seed = seed * 31UL + (uint32_t)rtcMin * 60UL + (uint32_t)rtcHour;
+  seed = seed * 31UL + (uint32_t)rtcDay * 31UL + (uint32_t)rtcMonth;
+  return seed;
 }
 
 // =========================================================================
@@ -470,58 +679,128 @@ int keyToTapIndex(char k) {
 }
 
 // =========================================================================
-//  4) CLT/A-DS Dual-Screen Shell
+//  4) CLT/A-DS Dual-Screen Shell (fixed char buffers only — no String / no heap)
 // =========================================================================
-String inputBuf = "";
+const uint8_t INPUT_MAX = 40;            // max command length
+char inputBuf[INPUT_MAX + 1] = "";       // 40 chars + NUL terminator
+uint8_t inputLen = 0;
+
 bool idleClockMode = true;
 bool serialClockOn = false;
 unsigned long lastClockMs = 0;
 uint8_t lastShownSec = 255;
 
-const char *DIR_FILES[] = {
-  "KERNEL.BIN  54K",
-  "BOOT.CFG    128",
-  "SYSTEM.CFG   64",
-  "README.TXT  256",
-  "KEYPAD.DRV   16",
-  "CLOCK.BIN     8"
-};
+// CMOS error banner cycling: CMOS DEAD -> CHK LINE -> CHK BTR every 3.5 s
+const unsigned long CMOS_ERR_CYCLE_MS = 3500UL;
+uint8_t lastCmosErrIdx = 0xFF;           // 0xFF = armed (not currently showing an error)
+uint8_t lastIdleMode = 0xFF;             // 0 = dead, 1 = millis() backup, 2 = normal RTC
+
+// ---- Shell input helpers (fixed buffers) ----
+void inputClear() {
+  inputLen = 0;
+  inputBuf[0] = '\0';
+}
+
+bool inputAppend(char c) {
+  if (inputLen >= INPUT_MAX) return false;
+  inputBuf[inputLen++] = c;
+  inputBuf[inputLen] = '\0';
+  return true;
+}
+
+bool inputBackspace() {
+  if (inputLen == 0) return false;
+  inputBuf[--inputLen] = '\0';
+  return true;
+}
+
+void inputSetLast(char c) {
+  if (inputLen > 0) inputBuf[inputLen - 1] = c;
+}
+
+void trimInPlace(char *s) {
+  uint8_t start = 0;
+  while (s[start] && isspace((unsigned char)s[start])) start++;
+  uint8_t n = strlen(s);
+  uint8_t end = n;
+  while (end > start && isspace((unsigned char)s[end - 1])) end--;
+  uint8_t w = 0;
+  for (uint8_t r = start; r < end; r++) s[w++] = s[r];
+  s[w] = '\0';
+}
+
+void toUpperInPlace(char *s) {
+  for (; *s; s++) {
+    if (*s >= 'a' && *s <= 'z') *s = (char)(*s - 'a' + 'A');
+  }
+}
+
+// Prefix test against a PROGMEM (PSTR) prefix, so command names stay in Flash.
+bool startsWithP(const char *s, const char *flashPrefix) {
+  uint8_t i = 0;
+  char c;
+  while ((c = (char)pgm_read_byte(flashPrefix + i)) != '\0') {
+    if (s[i] != c) return false;
+    i++;
+  }
+  return true;
+}
+
+// ---- Virtual file list (DIR viewer), stored in Flash: 6 records x 16 chars ----
 const uint8_t DIR_COUNT = 6;
+const char DIR_DATA[] PROGMEM =
+  "KERNEL.BIN  54K "   // record 0
+  "BOOT.CFG    128 "   // record 1
+  "SYSTEM.CFG   64 "   // record 2
+  "README.TXT  256 "   // record 3
+  "KEYPAD.DRV   16 "   // record 4
+  "CLOCK.BIN     8 ";  // record 5
+
+// Copies record `i` (16 chars) from Flash into `out` (needs 17 bytes) + NUL.
+void dirNameAt(uint8_t i, char *out) {
+  memcpy_P(out, DIR_DATA + (uint16_t)i * 16, 16);
+  out[16] = '\0';
+}
+
 bool dirViewMode = false;
 int dirOffset = 0;
 
+// ---- CMOS / BIOS Setup menu ----
 bool cmosMenuMode = false;
 uint8_t cmosCursor = 0;
-char cmosBuf[9] = "";
+char cmosBuf[9] = "";       // up to 8 digits + NUL
 uint8_t cmosLen = 0;
 const uint8_t CMOS_ITEM_COUNT = 6;
-bool haltedMode = false;
 
-static const __FlashStringHelper* cmosErrMsg() {
-  uint8_t step = (uint8_t)((millis() / 1000UL) % 3);
-  if (step == 0) return F("CMOS DEAD");
-  if (step == 1) return F("CHK LINE");
-  return F("CHK BTR");
-}
+// ---- Shutdown / halt state (replaces the old blocking while(true) loop) ----
+//  After SHUTDOWN the TOP backlight is switched off (temporary — CMOS RAM is
+//  not touched) and systemHalted becomes true. loop() then only runs
+//  shutdownTick(), a non-blocking marquee that is shown on the SUB screen
+//  (its backlight is hard-wired to 5V, so it stays readable) and mirrored on
+//  the dark TOP screen. There is intentionally no keypad exit: restart with
+//  the hardware RESET button or by cycling power.
+bool systemHalted = false;
+static const char HALT_MSG[] PROGMEM = "   turn off your CLT/A   ";
+const uint8_t HALT_MSG_LEN = sizeof(HALT_MSG) - 1;   // 25 chars
+const uint8_t HALT_MAX_POS = HALT_MSG_LEN - 16;      // 9 scroll steps
+uint8_t haltPos = 0;
+unsigned long haltNextMs = 0;
 
-void updateTopStatusBar() {
-  rtcReadNow();
-  char t[17], b[17];
-  snprintf_P(t, sizeof(t), PSTR("CLT/A-DS   %s"), numericMode ? "[123]" : "[ABC]");
-  if (rtcMin >= 60 || rtcSec >= 60) {
-    char ebuf[10];
-    strncpy_P(ebuf, (const char *)cmosErrMsg(), 9); ebuf[9] = '\0';
-    snprintf_P(b, sizeof(b), PSTR("--/-- %10s"), ebuf);
-  } else if (cmosFlags & CMOS_FLAG_12H) {
-    uint8_t h12 = rtcHour % 12;
-    if (h12 == 0) h12 = 12;
-    snprintf_P(b, sizeof(b), PSTR("%02u/%02u %s%02u:%02u:%02u"),
-               rtcMonth, rtcDay, (rtcHour >= 12) ? "PM" : "AM", h12, rtcMin, rtcSec);
+void shutdownTick() {
+  unsigned long now = millis();
+  if ((long)(now - haltNextMs) < 0) return;
+  char win[17];
+  memcpy_P(win, HALT_MSG + haltPos, 16);
+  win[16] = '\0';
+  lcdSubShowLinesP(F("Now It's safe to"), win);    // visible SUB screen marquee
+  lcdShowLinesP(F("Now It's safe to"), win);       // mirrored on the dark TOP screen
+  if (haltPos >= HALT_MAX_POS) {
+    haltPos = 0;
+    haltNextMs = now + 600;  // short pause before the marquee loops again
   } else {
-    snprintf_P(b, sizeof(b), PSTR("%02u/%02u   %02u:%02u:%02u"),
-               rtcMonth, rtcDay, rtcHour, rtcMin, rtcSec);
+    haltPos++;
+    haltNextMs = now + 350;
   }
-  lcdSubShowLines(t, b);
 }
 
 void showCmosMenu() {
@@ -544,19 +823,19 @@ void showCmosMenu() {
   } else if (cmosCursor == 4) {
     rtcReadNow();
     if (cmosLen > 0) {
-      snprintf_P(top, sizeof(top), PSTR("DATE YYYYMMDD #"));
+      snprintf_P(top, sizeof(top), PSTR("DATE YYYYMMDD"));
       snprintf_P(bot, sizeof(bot), PSTR(">DATE:%s_"), cmosBuf);
     } else {
-      snprintf_P(top, sizeof(top), PSTR("CMOS [5/6] 0-9+#"));
+      snprintf_P(top, sizeof(top), PSTR("CMOS[5/6] S15=OK"));
       snprintf_P(bot, sizeof(bot), PSTR(">DATE:%04u-%02u-%02u"), rtcYear, rtcMonth, rtcDay);
     }
   } else {
     rtcReadNow();
     if (cmosLen > 0) {
-      snprintf_P(top, sizeof(top), PSTR("TIME HHMMSS #"));
+      snprintf_P(top, sizeof(top), PSTR("TIME HHMMSS"));
       snprintf_P(bot, sizeof(bot), PSTR(">TIME:%s_"), cmosBuf);
     } else {
-      snprintf_P(top, sizeof(top), PSTR("CMOS [6/6] 0-9+#"));
+      snprintf_P(top, sizeof(top), PSTR("CMOS[6/6] S15=OK"));
       snprintf_P(bot, sizeof(bot), PSTR(">TIME:%02u:%02u:%02u"), rtcHour, rtcMin, rtcSec);
     }
   }
@@ -567,7 +846,15 @@ void cmosCommitTimeInput() {
   if (cmosLen == 0) return;
   rtcReadNow();
   int y = rtcYear, mo = rtcMonth, d = rtcDay, h = rtcHour, mi = rtcMin, s = rtcSec;
+  if (y < 2025 || y > 2099) y = 2027;
+  if (mo < 1 || mo > 12) mo = 1;
+  if (d < 1 || d > 31) d = 1;
+  if (h < 0 || h > 23) h = 0;
+  if (mi < 0 || mi > 59) mi = 0;
+  if (s < 0 || s > 59) s = 0;
+  bool changed = false;
   if (cmosCursor == 4) {
+    // Accepts YYYYMMDD (8 digits) or YYMMDD (6 digits)
     if (cmosLen == 8) {
       y  = (cmosBuf[0]-'0')*1000 + (cmosBuf[1]-'0')*100 + (cmosBuf[2]-'0')*10 + (cmosBuf[3]-'0');
       mo = (cmosBuf[4]-'0')*10 + (cmosBuf[5]-'0');
@@ -577,9 +864,9 @@ void cmosCommitTimeInput() {
       mo = (cmosBuf[2]-'0')*10 + (cmosBuf[3]-'0');
       d  = (cmosBuf[4]-'0')*10 + (cmosBuf[5]-'0');
     }
-    if (y >= 2025 && y <= 2099 && mo >= 1 && mo <= 12 && d >= 1 && d <= 31)
-      rtcSetTime((uint16_t)y, (uint8_t)mo, (uint8_t)d, (uint8_t)h, (uint8_t)mi, (uint8_t)s);
+    if (y >= 2025 && y <= 2099 && mo >= 1 && mo <= 12 && d >= 1 && d <= 31) changed = true;
   } else if (cmosCursor == 5) {
+    // Accepts HHMMSS (6 digits) or HHMM (4 digits, sec=0)
     if (cmosLen == 6) {
       h  = (cmosBuf[0]-'0')*10 + (cmosBuf[1]-'0');
       mi = (cmosBuf[2]-'0')*10 + (cmosBuf[3]-'0');
@@ -589,8 +876,15 @@ void cmosCommitTimeInput() {
       mi = (cmosBuf[2]-'0')*10 + (cmosBuf[3]-'0');
       s  = 0;
     }
-    if (h >= 0 && h <= 23 && mi >= 0 && mi <= 59 && s >= 0 && s <= 59)
-      rtcSetTime((uint16_t)y, (uint8_t)mo, (uint8_t)d, (uint8_t)h, (uint8_t)mi, (uint8_t)s);
+    if (h >= 0 && h <= 23 && mi >= 0 && mi <= 59 && s >= 0 && s <= 59) changed = true;
+  }
+  if (changed) {
+    rtcYear = (uint16_t)y; rtcMonth = (uint8_t)mo; rtcDay = (uint8_t)d;
+    rtcHour = (uint8_t)h;  rtcMin = (uint8_t)mi;   rtcSec = (uint8_t)s;
+    bool hwOk = rtcSetTime((uint16_t)y, (uint8_t)mo, (uint8_t)d, (uint8_t)h, (uint8_t)mi, (uint8_t)s);
+    // Always sync software millis() backup clock even when DS1302 is unplugged!
+    swSyncFromCurrent();
+    rtcFallbackActive = !hwOk;
   }
   cmosLen = 0; cmosBuf[0] = '\0';
 }
@@ -608,154 +902,322 @@ void enterShutdown() {
   lcdShowLinesPP(F("Turning off"), F("CLT/A-DS..."));
   lcdSubShowLinesPP(F("Powering down"), F("..."));
   delay(2200);
-  // Cut I2C main backlight BEFORE "Now It's safe..." (temporary — does NOT touch CMOS RAM)
+  // Turn off the TOP backlight BEFORE "Now It's safe..." (temporary — does NOT touch CMOS RAM)
   lcdBacklightOn = false;
   lcdExpanderWrite(0x00);
   Serial.println(F("Now It's safe to turn off your CLT/A"));
-  haltedMode = true;
-
-  lcdSubShowLinesPP(F("Now It's safe to"), F("power off DS"));
-  static const char botMsg[] PROGMEM = "   turn off your CLT/A   ";
-  const int len = sizeof(botMsg) - 1;
-  char win[17];
-  while (true) {
-    for (int pos = 0; pos <= len - 16; pos++) {
-      memcpy_P(win, botMsg + pos, 16);
-      win[16] = '\0';
-      lcdShowLinesP(F("Now It's safe to"), win);
-      delay(350);
-    }
-    delay(600);
-  }
+  Serial.println(F("(Restart: press the RESET button or cycle power)"));
+  // Halted state instead of while(true): loop() keeps calling shutdownTick()
+  // (non-blocking marquee) and ignores keypad / Serial input until reset.
+  systemHalted = true;
+  haltPos = 0;
+  haltNextMs = millis();
+  shutdownTick();
 }
 
 void showDirView() {
   lcdSubShowLinesPP(F("DIR: ARDUINO"), F("S6=^ S10=v S12=X"));
-  char top[17], bot[17];
-  snprintf(top, sizeof(top), "%-15.15s^", DIR_FILES[dirOffset]);
-  if (dirOffset + 1 < DIR_COUNT) snprintf(bot, sizeof(bot), "%-15.15sv", DIR_FILES[dirOffset + 1]);
-  else snprintf(bot, sizeof(bot), "(end) [CLS=Exit]");
+  char top[17], bot[17], fname[17];
+  dirNameAt(dirOffset, fname);
+  snprintf_P(top, sizeof(top), PSTR("%-15.15s^"), fname);
+  if (dirOffset + 1 < DIR_COUNT) {
+    dirNameAt(dirOffset + 1, fname);
+    snprintf_P(bot, sizeof(bot), PSTR("%-15.15sv"), fname);
+  } else {
+    snprintf_P(bot, sizeof(bot), PSTR("(end) S12=Exit"));
+  }
   lcdShowLines(top, bot);
 }
 
 void commitTap() { lastKeyIdx = -1; tapStep = 0; }
 
 void showTypingLine() {
-  updateTopStatusBar();
+  updateSubStatusBar();
   char bot[17];
-  const char *p = inputBuf.c_str();
-  size_t ilen = inputBuf.length();
-  if (ilen <= 11) snprintf_P(bot, sizeof(bot), PSTR("CLTA>%s"), p);
-  else snprintf_P(bot, sizeof(bot), PSTR(">%s"), p + (ilen - 15));
+  // Fixed stack buffer — never fails under low SRAM (no String concat!)
+  if (inputLen <= 11) {
+    snprintf_P(bot, sizeof(bot), PSTR("CLTA>%s"), inputBuf);
+  } else {
+    snprintf_P(bot, sizeof(bot), PSTR(">%s"), inputBuf + (inputLen - 15));
+  }
   lcdShowLinesP(F("READY. TYPE HELP"), bot);
 }
 
+// Current index of the CMOS error banner: 0 = CMOS DEAD, 1 = CHK LINE, 2 = CHK BTR.
+// Changes every CMOS_ERR_CYCLE_MS (3.5 s).
+uint8_t cmosErrIdx() {
+  return (uint8_t)((millis() / CMOS_ERR_CYCLE_MS) % 3);
+}
+
+static const __FlashStringHelper* cmosErrMsg() {
+  switch (cmosErrIdx()) {
+    case 0:  return F("CMOS DEAD");
+    case 1:  return F("CHK LINE");
+    default: return F("CHK BTR");
+  }
+}
+
+// SUB (16-pin) screen status bar: top line = title + input mode, bottom line =
+// date/time.  States:
+//   normal RTC : "MM/DD   HH:MM:SS" (or 12H AM/PM)
+//   fallback   : top line cycles CMOS DEAD / CHK LINE / CHK BTR every 3.5 s
+//                (no MM/DD), bottom line "TIME HH:MM:SS" from the millis() backup
+//   dead (no RTC, no backup): bottom "--/-- <cycling error>"
+void updateSubStatusBar() {
+  rtcReadNow();
+  char t[17], b[17];
+  const char *modeStr = numericMode ? "123" : "ABC";
+  if (rtcFallbackActive) {
+    switch (cmosErrIdx()) {
+      case 0:  snprintf_P(t, sizeof(t), PSTR("CMOS DEAD  [%s]"), modeStr); break;
+      case 1:  snprintf_P(t, sizeof(t), PSTR("CHK LINE   [%s]"), modeStr); break;
+      default: snprintf_P(t, sizeof(t), PSTR("CHK BTR    [%s]"), modeStr); break;
+    }
+    if (cmosFlags & CMOS_FLAG_12H) {
+      uint8_t h12 = rtcHour % 12;
+      if (h12 == 0) h12 = 12;
+      snprintf_P(b, sizeof(b), PSTR("TIME %s%02u:%02u:%02u"),
+                 (rtcHour >= 12) ? "PM" : "AM", h12, rtcMin, rtcSec);
+    } else {
+      snprintf_P(b, sizeof(b), PSTR("TIME %02u:%02u:%02u"), rtcHour, rtcMin, rtcSec);
+    }
+  } else if (!rtcTimeValid()) {
+    char ebuf[10];
+    strncpy_P(ebuf, (const char *)cmosErrMsg(), 9); ebuf[9] = '\0';
+    snprintf_P(t, sizeof(t), PSTR("CLT/A-DS   [%s]"), modeStr);
+    snprintf_P(b, sizeof(b), PSTR("--/-- %9s"), ebuf);
+  } else if (cmosFlags & CMOS_FLAG_12H) {
+    uint8_t h12 = rtcHour % 12;
+    if (h12 == 0) h12 = 12;
+    snprintf_P(t, sizeof(t), PSTR("CLT/A-DS   [%s]"), modeStr);
+    snprintf_P(b, sizeof(b), PSTR("%02u/%02u %s%02u:%02u:%02u"),
+               rtcMonth, rtcDay, (rtcHour >= 12) ? "PM" : "AM", h12, rtcMin, rtcSec);
+  } else {
+    snprintf_P(t, sizeof(t), PSTR("CLT/A-DS   [%s]"), modeStr);
+    snprintf_P(b, sizeof(b), PSTR("%02u/%02u   %02u:%02u:%02u"),
+               rtcMonth, rtcDay, rtcHour, rtcMin, rtcSec);
+  }
+  lcdSubShowLines(t, b);
+}
+
 void updateIdleClock() {
-  updateTopStatusBar();
+  updateSubStatusBar();
   char bot[17];
   snprintf_P(bot, sizeof(bot), PSTR("CLTA> _  [%s]"), numericMode ? "123" : "ABC");
-  lcdShowLinesP(F("CLT/A-DS v1.0"), bot);
+  lcdShowLinesP(F("CLT/A-DS v1.1"), bot);
   if (serialClockOn) {
-    char sbuf[32];
-    snprintf(sbuf, sizeof(sbuf), "[RTC] %04u-%02u-%02u %02u:%02u:%02u",
-             rtcYear, rtcMonth, rtcDay, rtcHour, rtcMin, rtcSec);
+    char sbuf[44];
+    if (rtcFallbackActive) {
+      snprintf_P(sbuf, sizeof(sbuf), PSTR("[RTC-SW] %04u-%02u-%02u %02u:%02u:%02u (CHK LINE)"),
+                 rtcYear, rtcMonth, rtcDay, rtcHour, rtcMin, rtcSec);
+    } else if (!rtcTimeValid()) {
+      snprintf_P(sbuf, sizeof(sbuf), PSTR("[RTC] CMOS DEAD / CHK LINE / BTR"));
+    } else {
+      snprintf_P(sbuf, sizeof(sbuf), PSTR("[RTC] %04u-%02u-%02u %02u:%02u:%02u"),
+                 rtcYear, rtcMonth, rtcDay, rtcHour, rtcMin, rtcSec);
+    }
     Serial.println(sbuf);
   }
 }
 
-void runCommand(String raw) {
+// Runs one command. `rawIn` is copied into fixed buffers (max 40 chars).
+void runCommand(const char *rawIn) {
   commitTap();
-  raw.trim();
-  if (raw.length() == 0) {
+  char work[INPUT_MAX + 1];
+  strncpy(work, rawIn, INPUT_MAX);
+  work[INPUT_MAX] = '\0';
+  trimInPlace(work);
+  if (work[0] == '\0') {
     idleClockMode = true;
     updateIdleClock();
     Serial.print(F("\r\nCLTA>"));
     return;
   }
 
-  String upper = raw;
-  upper.toUpperCase();
+  char upper[INPUT_MAX + 1];
+  strncpy(upper, work, INPUT_MAX);
+  upper[INPUT_MAX] = '\0';
+  toUpperInPlace(upper);
   idleClockMode = false;
 
-  if (upper == "VER") {
-    Serial.println(F("\r\nCLT/A-DS 1.0 — Dual-Screen Arduino Uno R3"));
-    lcdShowLinesPP(F("CLT/A-DS v1.0"), F("Dual-LCD Ready!"));
-  } else if (upper == "CLS") {
+  if (strcmp_P(upper, PSTR("VER")) == 0) {
+    Serial.println(F("\r\nCLT/A-DS 1.1 (DS1302) — Dual-Screen Command Line Tool for Arduino (Uno R3)"));
+    lcdShowLinesPP(F("CLT/A-DS v1.1"), F("Dual-LCD Ready!"));
+  } else if (strcmp_P(upper, PSTR("DARK")) == 0 || strcmp_P(upper, PSTR("SLEEP")) == 0 || strcmp_P(upper, PSTR("DIM")) == 0) {
+    // Temporary night mode: TOP backlight OFF + SUB display blank.
+    // (No RGB LED on CLT/A-DS — every GPIO is used by the two LCDs, RTC, keypad.)
+    tempDarkMode = true;
+    lcdBacklightOn = false;
+    lcdExpanderWrite(0x00);
+    lcd2Command(0x08);            // SUB display OFF (backlight is hard-wired 5V)
+    Serial.println(F("\r\n[SLEEP] Backlight OFF, SUB display blank (press any key or WAKE)"));
+    Serial.print(F("CLTA>"));
+    return;
+  } else if (strcmp_P(upper, PSTR("WAKE")) == 0 || strcmp_P(upper, PSTR("LIGHT")) == 0) {
+    tempDarkMode = false;
+    lcdBacklightOn = true;
+    lcdExpanderWrite(0x00);
+    lcd2Command(0x0C);            // SUB display ON
+    idleClockMode = true;
+    updateIdleClock();
+    Serial.println(F("\r\n[WAKE] Backlight ON"));
+    Serial.print(F("CLTA>"));
+    return;
+  } else if (strcmp_P(upper, PSTR("LED OFF")) == 0) {
+    Serial.println(F("\r\n[LED] Not fitted: CLT/A-DS has no free pins for the RGB LED"));
+    lcdShowLinesPP(F("Status LED"), F("Not fitted"));
+  } else if (strcmp_P(upper, PSTR("LED ON")) == 0) {
+    Serial.println(F("\r\n[LED] Not fitted: CLT/A-DS has no free pins for the RGB LED"));
+    lcdShowLinesPP(F("Status LED"), F("Not fitted"));
+  } else if (strcmp_P(upper, PSTR("CLS")) == 0) {
     Serial.println(F("\r\n\r\n"));
     idleClockMode = true;
     updateIdleClock();
-  } else if (upper == "HELP") {
+  } else if (strcmp_P(upper, PSTR("HELP")) == 0) {
     Serial.println(F("\r\nVER DIR TYPE MEM DATE TIME SETDATE SETTIME RTCFIX RTCMON CMOS SHUTDOWN ECHO CLS"));
     Serial.println(F("GAMES: DINO RACE REACT GUESS"));
+    Serial.println(F("KEYS: S4=ABC/123 S8=DEL S12=CLS S15(#)=Enter S16=Confirm"));
+    Serial.println(F("PWR: SLEEP/DARK/DIM WAKE/LIGHT (no RGB LED fitted on CLT/A-DS)"));
     lcdShowLinesPP(F("CMOS SHUTDOWN"), F("DINO RACE REACT"));
-  } else if (upper == "CMOS" || upper == "BIOS") {
+  } else if (strcmp_P(upper, PSTR("CMOS")) == 0 || strcmp_P(upper, PSTR("BIOS")) == 0) {
+    Serial.println(F("\r\n[CMOS SETUP] S6/S2=Up S10/S16=Down S15(#)/S4=Toggle S12=Exit"));
+    Serial.println(F("[DATE/TIME] 0-9=Digit S8=Del S15(#)=Save S16=Next S12=Exit"));
     cmosMenuMode = true;
     cmosCursor = 0;
     showCmosMenu();
-  } else if (upper == "SHUTDOWN" || upper == "POWEROFF" || upper == "HALT") {
+  } else if (strcmp_P(upper, PSTR("SHUTDOWN")) == 0 || strcmp_P(upper, PSTR("POWEROFF")) == 0 || strcmp_P(upper, PSTR("HALT")) == 0) {
     enterShutdown();
-  } else if (upper == "DIR") {
+    return;  // system halted: no prompt until RESET / power cycle
+  } else if (strcmp_P(upper, PSTR("DIR")) == 0) {
+    rtcReadNow();
+    Serial.println(F("\r\n Volume: ARDUINO-CLTA-DS"));
+    char line[48];
+    for (uint8_t i = 0; i < DIR_COUNT; i++) {
+      char fname[17];
+      dirNameAt(i, fname);
+      snprintf_P(line, sizeof(line), PSTR(" %-15.15s  %02u-%02u-%02u"), fname, rtcMonth, rtcDay, rtcYear % 100);
+      Serial.println(line);
+    }
+    Serial.println(F(" [DIR] S6/S2=Up S10/S16=Down S12=Exit (S8/S15 also exit)"));
     dirViewMode = true;
     dirOffset = 0;
     showDirView();
-  } else if (upper.startsWith("TYPE")) {
-    lcdShowLinesPP(F("CLT/A-DS Shell"), F("I2C + 16pin LCD"));
-  } else if (upper == "MEM") {
+  } else if (startsWithP(upper, PSTR("TYPE"))) {
+    Serial.println(F("\r\nCLT/A-DS (Dual-Screen Command Line Tool for Arduino) on Uno R3!"));
+    lcdShowLinesPP(F("CLT/A-DS Dual LCD"), F("on Arduino Uno!"));
+  } else if (strcmp_P(upper, PSTR("MEM")) == 0) {
+    Serial.println(F("\r\nSRAM: 2048B / Flash: 32KB"));
     lcdShowLinesPP(F("SRAM: 2048 bytes"), F("Dual LCD + RTC"));
-  } else if (upper == "DATE") {
+  } else if (strcmp_P(upper, PSTR("DATE")) == 0) {
     rtcReadNow();
     char buf[17];
-    snprintf(buf, sizeof(buf), "%04u-%02u-%02u", rtcYear, rtcMonth, rtcDay);
+    snprintf_P(buf, sizeof(buf), PSTR("%04u-%02u-%02u"), rtcYear, rtcMonth, rtcDay);
+    Serial.print(F("\r\nDate: ")); Serial.println(buf);
     lcdShowLinesP(F("Current DATE:"), buf);
-  } else if (upper == "TIME") {
+  } else if (strcmp_P(upper, PSTR("TIME")) == 0) {
     rtcReadNow();
     char buf[17];
-    if (rtcMin >= 60 || rtcSec >= 60) snprintf_P(buf, sizeof(buf), PSTR("CMOS DEAD"));
-    else snprintf(buf, sizeof(buf), "%02u:%02u:%02u", rtcHour, rtcMin, rtcSec);
+    if (!rtcTimeValid()) snprintf_P(buf, sizeof(buf), PSTR("CMOS DEAD"));
+    else snprintf_P(buf, sizeof(buf), PSTR("%02u:%02u:%02u"), rtcHour, rtcMin, rtcSec);
+    Serial.print(F("\r\nTime: ")); Serial.println(buf);
     lcdShowLinesP(F("Current TIME:"), buf);
-  } else if (upper.startsWith("SETDATE ")) {
+  } else if (startsWithP(upper, PSTR("SETDATE "))) {
     int y, mo, d, h, mi, s;
-    const char *arg = raw.c_str() + 8;
-    if (sscanf(arg, "%d-%d-%d %d:%d:%d", &y, &mo, &d, &h, &mi, &s) == 6) {
-      rtcSetTime((uint16_t)y, (uint8_t)mo, (uint8_t)d, (uint8_t)h, (uint8_t)mi, (uint8_t)s);
-      lcdShowLinesPP(F("RTC Saved!"), F("Date+Time OK"));
-    } else if (sscanf(arg, "%d-%d-%d", &y, &mo, &d) == 3) {
+    const char *arg = work + 8;
+    if (sscanf_P(arg, PSTR("%d-%d-%d %d:%d:%d"), &y, &mo, &d, &h, &mi, &s) == 6) {
+      if (rtcSetTime((uint16_t)y, (uint8_t)mo, (uint8_t)d, (uint8_t)h, (uint8_t)mi, (uint8_t)s)) {
+        swSyncFromCurrent();
+        Serial.println(F("\r\nRTC date+time saved!"));
+        lcdShowLinesPP(F("RTC Saved!"), F("Date+Time OK"));
+      } else {
+        Serial.println(F("\r\nSETDATE out of range (YYYY 2000-2099, MM 1-12, DD 1-31, HH 0-23, MI/SS 0-59)"));
+        lcdShowLinesPP(F("SETDATE Error"), F("Out of range"));
+      }
+    } else if (sscanf_P(arg, PSTR("%d-%d-%d"), &y, &mo, &d) == 3) {
       rtcReadNow();
-      rtcSetTime((uint16_t)y, (uint8_t)mo, (uint8_t)d, rtcHour, rtcMin, rtcSec);
-      lcdShowLinesPP(F("RTC Date Saved"), F("Time Kept OK"));
+      if (rtcSetTime((uint16_t)y, (uint8_t)mo, (uint8_t)d, rtcHour, rtcMin, rtcSec)) {
+        swSyncFromCurrent();
+        Serial.println(F("\r\nRTC date saved! (time kept)"));
+        lcdShowLinesPP(F("RTC Date Saved"), F("Time Kept OK"));
+      } else {
+        Serial.println(F("\r\nSETDATE out of range (YYYY 2000-2099, MM 1-12, DD 1-31)"));
+        lcdShowLinesPP(F("SETDATE Error"), F("Out of range"));
+      }
     } else {
+      Serial.println(F("\r\nUsage: SETDATE YYYY-MM-DD [HH:MM:SS]"));
       lcdShowLinesPP(F("SETDATE Error"), F("YYYY-MM-DD"));
     }
-  } else if (upper.startsWith("SETTIME ")) {
-    int h, mi, s = 0;
-    const char *arg = raw.c_str() + 8;
-    int cnt = sscanf(arg, "%d:%d:%d", &h, &mi, &s);
+  } else if (startsWithP(upper, PSTR("SETTIME "))) {
+    int h = 0, mi = 0, s = 0;
+    const char *arg = work + 8;
+    int cnt = sscanf_P(arg, PSTR("%d:%d:%d"), &h, &mi, &s);
     if (cnt >= 2 && h >= 0 && h < 24 && mi >= 0 && mi < 60 && s >= 0 && s < 60) {
       rtcReadNow();
-      rtcSetTime(rtcYear, rtcMonth, rtcDay, (uint8_t)h, (uint8_t)mi, (uint8_t)s);
-      char buf[17];
-      snprintf(buf, sizeof(buf), "%02d:%02d:%02d", h, mi, s);
-      lcdShowLinesP(F("RTC Time Saved"), buf);
+      if (rtcDateValid(rtcYear, rtcMonth, rtcDay) &&
+          rtcSetTime(rtcYear, rtcMonth, rtcDay, (uint8_t)h, (uint8_t)mi, (uint8_t)s)) {
+        swSyncFromCurrent();
+        char buf[17];
+        snprintf_P(buf, sizeof(buf), PSTR("%02d:%02d:%02d"), h, mi, s);
+        Serial.print(F("\r\nRTC time saved -> ")); Serial.println(buf);
+        lcdShowLinesP(F("RTC Time Saved"), buf);
+      } else {
+        Serial.println(F("\r\nSETTIME failed: RTC date invalid (run SETDATE first)"));
+        lcdShowLinesPP(F("SETTIME Error"), F("Run SETDATE"));
+      }
     } else {
+      Serial.println(F("\r\nUsage: SETTIME HH:MM[:SS]"));
       lcdShowLinesPP(F("SETTIME Error"), F("Use HH:MM:SS"));
     }
-  } else if (upper == "RTCMON ON" || upper == "RTCMON") {
-    serialClockOn = true; cmosFlags |= CMOS_FLAG_MON; cmosSave();
+  } else if (startsWithP(upper, PSTR("RTCFIX "))) {
+    long delta = atol(work + 7);
+    rtcReadNow();
+    if (!rtcTimeValid() || !rtcDateValid(rtcYear, rtcMonth, rtcDay)) {
+      Serial.println(F("\r\nRTCFIX aborted: RTC time/date invalid (use SETDATE)"));
+      lcdShowLinesPP(F("RTCFIX Error"), F("RTC time bad"));
+    } else {
+      long totalSec = (long)rtcHour * 3600L + (long)rtcMin * 60L + (long)rtcSec + delta;
+      while (totalSec < 0) totalSec += 86400L;
+      totalSec %= 86400L;
+      uint8_t nh = totalSec / 3600L;
+      uint8_t nm = (totalSec % 3600L) / 60L;
+      uint8_t ns = totalSec % 60L;
+      rtcSetTime(rtcYear, rtcMonth, rtcDay, nh, nm, ns);
+      swSyncFromCurrent();
+      char buf[17];
+      snprintf_P(buf, sizeof(buf), PSTR("%02u:%02u:%02u (%+ld)"), nh, nm, ns, delta);
+      Serial.print(F("\r\nRTC adjusted -> ")); Serial.println(buf);
+      lcdShowLinesP(F("RTC Adjusted:"), buf);
+    }
+  } else if (strcmp_P(upper, PSTR("RTCMON ON")) == 0 || strcmp_P(upper, PSTR("RTCMON")) == 0) {
+    serialClockOn = true;
+    cmosFlags |= CMOS_FLAG_MON;
+    cmosSave();
+    Serial.println(F("\r\n[RTC] Serial monitor live clock ON (saved to CMOS)"));
     lcdShowLinesPP(F("RTCMON: ON"), F("Saved to CMOS"));
-  } else if (upper == "RTCMON OFF") {
-    serialClockOn = false; cmosFlags &= ~CMOS_FLAG_MON; cmosSave();
+  } else if (strcmp_P(upper, PSTR("RTCMON OFF")) == 0) {
+    serialClockOn = false;
+    cmosFlags &= ~CMOS_FLAG_MON;
+    cmosSave();
+    Serial.println(F("\r\n[RTC] Serial monitor live clock OFF (saved to CMOS)"));
     lcdShowLinesPP(F("RTCMON: OFF"), F("Saved to CMOS"));
-  } else if (upper == "DINO") {
+  } else if (strcmp_P(upper, PSTR("DINO")) == 0) {
+    Serial.println(F("\r\nStarting DINO... (S2/S6/S15/S16=Jump, S15(#)=Retry, S12=Exit)"));
     startDino();
-  } else if (upper == "RACE") {
+  } else if (strcmp_P(upper, PSTR("RACE")) == 0) {
+    Serial.println(F("\r\nStarting RACE... (S2/S6=Up, S10/S16=Down, S15(#)=Retry, S12=Exit)"));
     startRace();
-  } else if (upper == "REACT") {
+  } else if (strcmp_P(upper, PSTR("REACT")) == 0) {
+    Serial.println(F("\r\nStarting REACT... (Any key on GO, S15(#)=Retry, S12=Exit)"));
     startReact();
-  } else if (upper == "GUESS") {
+  } else if (strcmp_P(upper, PSTR("GUESS")) == 0) {
+    Serial.println(F("\r\nStarting GUESS 1~99... (0-9 + S15(#)=Try, S8=Del, S15(#)=Retry, S12=Exit)"));
     startGuess();
-  } else if (upper.startsWith("ECHO ")) {
-    lcdShowLinesP(F("ECHO:"), raw.c_str() + 5);
+  } else if (startsWithP(upper, PSTR("ECHO "))) {
+    const char *msg = work + 5;
+    Serial.print(F("\r\n")); Serial.println(msg);
+    lcdShowLinesP(F("ECHO:"), msg);
   } else {
+    Serial.println(F("\r\nUnknown command"));
     lcdShowLinesPP(F("Unknown command"), F("Type HELP"));
   }
   Serial.print(F("\r\nCLTA>"));
@@ -763,8 +1225,19 @@ void runCommand(String raw) {
 
 void handleKeypadKey(char k) {
   unsigned long now = millis();
+  if (tempDarkMode) {
+    // Any key wakes both screens without typing.
+    tempDarkMode = false;
+    lcdBacklightOn = true;
+    lcdExpanderWrite(0x00);
+    lcd2Command(0x0C);
+    idleClockMode = true;
+    updateIdleClock();
+    return;
+  }
   if (gameHandleKey(k)) return;
   if (cmosMenuMode) {
+    // Digits 0-9 type directly into DATE (8 max) / TIME (6 max)
     if (cmosCursor >= 4 && k >= '0' && k <= '9') {
       uint8_t maxLen = (cmosCursor == 4) ? 8 : 6;
       if (cmosLen < maxLen) {
@@ -774,38 +1247,94 @@ void handleKeypadKey(char k) {
       }
       return;
     }
-    if (k == 'B') {
-      if (cmosLen > 0) { cmosBuf[--cmosLen] = '\0'; showCmosMenu(); }
-      else { cmosMenuMode = false; idleClockMode = true; updateIdleClock(); }
+    if (k == 'B') {  // S8 = backspace / exit when empty
+      if (cmosLen > 0) {
+        cmosBuf[--cmosLen] = '\0';
+        showCmosMenu();
+      } else {
+        cmosMenuMode = false;
+        idleClockMode = true;
+        updateIdleClock();
+      }
       return;
     }
-    if (k == '#') {
-      if (cmosCursor < 4) { cmosFlags ^= (1 << cmosCursor); cmosSave(); serialClockOn = (cmosFlags & CMOS_FLAG_MON) != 0; }
-      else cmosCommitTimeInput();
+    if (k == '#') {  // S15 = toggle (items 1-4) / commit input (items 5-6)
+      if (cmosCursor < 4) {
+        cmosFlags ^= (1 << cmosCursor);
+        cmosSave();
+        serialClockOn = (cmosFlags & CMOS_FLAG_MON) != 0;
+      } else {
+        cmosCommitTimeInput();
+      }
       showCmosMenu();
       return;
     }
-    if (k == 'A' && cmosCursor < 4) {
-      cmosFlags ^= (1 << cmosCursor); cmosSave(); serialClockOn = (cmosFlags & CMOS_FLAG_MON) != 0; showCmosMenu();
+    if (k == 'A') {  // S4 = toggle item (1-4)
+      if (cmosCursor < 4) {
+        cmosFlags ^= (1 << cmosCursor);
+        cmosSave();
+        serialClockOn = (cmosFlags & CMOS_FLAG_MON) != 0;
+        showCmosMenu();
+      }
       return;
     }
-    if (k == 'D') { cmosLen = 0; cmosBuf[0] = '\0'; cmosCursor = (cmosCursor + 1) % CMOS_ITEM_COUNT; showCmosMenu(); return; }
-    if (k == 'C') { cmosLen = 0; cmosBuf[0] = '\0'; cmosMenuMode = false; idleClockMode = true; updateIdleClock(); return; }
-    if (cmosCursor < 4 && (k == '5' || k == '2')) { cmosCursor = (cmosCursor == 0) ? (CMOS_ITEM_COUNT - 1) : (cmosCursor - 1); showCmosMenu(); return; }
-    if (cmosCursor < 4 && k == '8') { cmosCursor = (cmosCursor + 1) % CMOS_ITEM_COUNT; showCmosMenu(); return; }
+    if (k == 'D') {  // S16 = next item (wraps)
+      cmosLen = 0; cmosBuf[0] = '\0';
+      cmosCursor = (cmosCursor + 1) % CMOS_ITEM_COUNT;
+      showCmosMenu();
+      return;
+    }
+    if (k == 'C') {  // S12 = exit menu
+      cmosLen = 0; cmosBuf[0] = '\0';
+      cmosMenuMode = false;
+      idleClockMode = true;
+      updateIdleClock();
+      return;
+    }
+    // Items 1-4 only: S6/S2 ('5'/'2') = Up, S10 ('8') = Down
+    if (cmosCursor < 4 && (k == '5' || k == '2')) {
+      cmosCursor = (cmosCursor == 0) ? (CMOS_ITEM_COUNT - 1) : (cmosCursor - 1);
+      showCmosMenu();
+      return;
+    }
+    if (cmosCursor < 4 && k == '8') {
+      cmosCursor = (cmosCursor + 1) % CMOS_ITEM_COUNT;
+      showCmosMenu();
+      return;
+    }
     return;
   }
   if (dirViewMode) {
-    if (k == '5' || k == '2') { if (dirOffset > 0) dirOffset--; showDirView(); return; }
-    if (k == '8' || k == 'D') { if (dirOffset + 2 < DIR_COUNT) dirOffset++; else dirOffset = 0; showDirView(); return; }
-    if (k == 'C' || k == '#' || k == 'B') { dirViewMode = false; idleClockMode = true; updateIdleClock(); return; }
+    // S6/S2 ('5'/'2') = Up, S10/S16 ('8'/'D') = Down (wraps), S12/S8/S15 = Exit
+    if (k == '5' || k == '2') {
+      if (dirOffset > 0) dirOffset--;
+      showDirView();
+      return;
+    }
+    if (k == '8' || k == 'D') {
+      if (dirOffset + 2 < DIR_COUNT) dirOffset++;
+      else dirOffset = 0;
+      showDirView();
+      return;
+    }
+    if (k == 'C' || k == '#' || k == 'B') {
+      dirViewMode = false;
+      idleClockMode = true;
+      updateIdleClock();
+      return;
+    }
     return;
   }
   if (k == 'A') { commitTap(); numericMode = !numericMode; idleClockMode = false; showTypingLine(); return; }
-  if (k == 'B') { commitTap(); if (inputBuf.length() > 0) inputBuf.remove(inputBuf.length() - 1); idleClockMode = false; showTypingLine(); return; }
-  if (k == 'C') { commitTap(); inputBuf = ""; idleClockMode = true; updateIdleClock(); return; }
+  if (k == 'B') { commitTap(); inputBackspace(); idleClockMode = false; showTypingLine(); return; }
+  if (k == 'C') { commitTap(); inputClear(); idleClockMode = true; updateIdleClock(); return; }
   if (k == 'D') { commitTap(); idleClockMode = false; showTypingLine(); return; }
-  if (k == '#') { String cmd = inputBuf; inputBuf = ""; runCommand(cmd); return; }
+  if (k == '#') {
+    commitTap();
+    runCommand(inputBuf);
+    inputClear();
+    return;
+  }
 
   int idx = keyToTapIndex(k);
   if (idx < 0) return;
@@ -813,19 +1342,19 @@ void handleKeypadKey(char k) {
 
   if (numericMode && k != '*') {
     commitTap();
-    if (inputBuf.length() < 40) inputBuf += k;
+    inputAppend(k);
     showTypingLine();
     return;
   }
 
   const char *chars = MULTI_TAP[idx];
   int len = strlen(chars);
-  if (idx == lastKeyIdx && (now - lastTapMs) <= TAP_TIMEOUT_MS && inputBuf.length() > 0) {
+  if (idx == lastKeyIdx && (now - lastTapMs) <= TAP_TIMEOUT_MS && inputLen > 0) {
     tapStep = (tapStep + 1) % len;
-    inputBuf.setCharAt(inputBuf.length() - 1, chars[tapStep]);
+    inputSetLast(chars[tapStep]);
   } else {
     tapStep = 0;
-    if (inputBuf.length() < 40) inputBuf += chars[0];
+    inputAppend(chars[0]);
     lastKeyIdx = idx;
   }
   lastTapMs = now;
@@ -838,15 +1367,18 @@ void setup() {
   keypadInit();
   lcdTopInit();
   lcd2Init();
+  if (!lcdPresent) {
+    Serial.println(F("[ERR] TOP I2C LCD not detected (0x27/0x3F) - re-probing every 250 ms"));
+  }
 
-  lcdShowLinesPP(F("CLT/A-DS v1.0"), F("MAIN: I2C LCD"));
+  lcdShowLinesPP(F("CLT/A-DS v1.1"), F("MAIN: I2C LCD"));
   lcdSubShowLinesPP(F("Starting..."), F("SUB: 16-pin LCD"));
   delay(1000);
 
   rtcReadNow();
   bool batLost = !rtcCheckMagic() || !rtcIsRunning() || rtcYear < 2025 || rtcYear > 2099 || rtcMonth == 0 || rtcMonth > 12;
   if (batLost) {
-    showCmosBatteryWarning();
+    showCmosBatteryWarning();   // max 2 scroll passes, any key skips
     rtcSetFromCompileTime();
     cmosFlags = CMOS_DEFAULT;
     cmosSave();
@@ -856,15 +1388,78 @@ void setup() {
   }
   serialClockOn = (cmosFlags & CMOS_FLAG_MON) != 0;
 
-  Serial.println(F("CLT/A-DS v1.0 Ready! (Dual 16x2 LCDs + RTC + 4x4 Keypad)"));
+  Serial.print(F("LCD I2C addr: 0x"));
+  Serial.println(lcdAddr, HEX);
+  Serial.println(F("RTC: DS1302 (D3=RST, D4=DAT, D5=CLK shared with LCD2 RS)"));
+  rtcReadNow();
+  char bootRtc[32];
+  snprintf_P(bootRtc, sizeof(bootRtc), PSTR("[RTC] %04u-%02u-%02u %02u:%02u:%02u"),
+             rtcYear, rtcMonth, rtcDay, rtcHour, rtcMin, rtcSec);
+  Serial.println(bootRtc);
+  Serial.println(F("CLT/A-DS v1.1 Ready! (Dual 16x2 LCDs + DS1302 + 4x4 Keypad, no String)"));
+  Serial.println(F("KEYS: S4=ABC/123 S8=DEL S12=CLS S15(#)=Enter S16=Confirm | HELP for all"));
   Serial.print(F("CLTA>"));
-  if (cmosFlags & CMOS_FLAG_BOOT) { idleClockMode = false; showTypingLine(); }
-  else { idleClockMode = true; updateIdleClock(); }
+  if (cmosFlags & CMOS_FLAG_BOOT) {
+    idleClockMode = false;
+    showTypingLine();
+  } else {
+    idleClockMode = true;
+    updateIdleClock();
+  }
+}
+
+unsigned long lastLcdProbeMs = 0;
+
+// 250 ms real-time probe of the TOP I2C LCD (0x27 / 0x3F):
+//  - hot-unplug: lcdPresent becomes false (writes to the missing LCD fail quietly)
+//  - hot-replug: lcdTopInit() re-initialises the LCD; returns true so loop()
+//    can redraw the current screen.
+// (The SUB 16-pin LCD is parallel, so it cannot be probed.)
+bool lcdTopProbe() {
+  unsigned long now = millis();
+  if (now - lastLcdProbeMs < 250UL) return false;
+  lastLcdProbeMs = now;
+  if (lcdPresent) {
+    Wire.beginTransmission(lcdAddr);
+    if (Wire.endTransmission() != 0) {
+      lcdPresent = false;
+      Serial.println(F("[LCD] TOP I2C LCD lost - re-probing every 250 ms"));
+    }
+    return false;
+  }
+  uint8_t addr = lcdDetectAddress();   // probes 0x27 and 0x3F, updates lcdPresent
+  if (!lcdPresent) return false;
+  lcdAddr = addr;
+  lcdTopInit();
+  Serial.print(F("[LCD] TOP I2C LCD reconnected at 0x"));
+  Serial.println(lcdAddr, HEX);
+  return true;
 }
 
 void loop() {
+  bool lcdBack = lcdTopProbe();
+  if (systemHalted) {
+    if (lcdBack) {
+      lcdBacklightOn = false;      // keep the TOP screen dark while halted
+      lcdExpanderWrite(0x00);
+      haltNextMs = millis();       // redraw the marquee right away
+    }
+    shutdownTick();                // non-blocking marquee; restart only via RESET / power cycle
+    return;
+  }
+  if (lcdBack) {
+    // TOP I2C LCD was just plugged back in: redraw whatever screen is current.
+    if (activeGame != GAME_NONE) { /* games redraw themselves every tick */ }
+    else if (cmosMenuMode) showCmosMenu();
+    else if (dirViewMode) showDirView();
+    else if (idleClockMode) updateIdleClock();
+    else showTypingLine();
+  }
+
   char k = scanKeypadEdge();
   if (k) handleKeypadKey(k);
+  if (systemHalted) return;   // SHUTDOWN command just ran
+
   if (lastKeyIdx != -1 && (millis() - lastTapMs) > TAP_TIMEOUT_MS) commitTap();
 
   gameTick();
@@ -873,25 +1468,62 @@ void loop() {
   while (Serial.available()) {
     char c = (char)Serial.read();
     if (c == '\r' || c == '\n') {
-      if (inputBuf.length() > 0) { String cmd = inputBuf; inputBuf = ""; runCommand(cmd); }
+      if (inputLen > 0) {
+        runCommand(inputBuf);
+        inputClear();
+        if (systemHalted) return;
+      }
     } else if (c == '\b' || c == 127) {
-      if (inputBuf.length() > 0) inputBuf.remove(inputBuf.length() - 1);
+      inputBackspace();
       showTypingLine();
-    } else if (c >= 32 && c <= 126 && inputBuf.length() < 40) {
-      idleClockMode = false; inputBuf += c; showTypingLine();
+    } else if (c >= 32 && c <= 126 && inputLen < INPUT_MAX) {
+      idleClockMode = false;
+      inputAppend(c);
+      showTypingLine();
     }
   }
 
   if (idleClockMode && millis() - lastClockMs >= 200) {
     unsigned long nowMs = millis();
     rtcReadNow();
-    bool badRtc = (rtcMin >= 60 || rtcSec >= 60);
-    if ((!badRtc && rtcSec != lastShownSec) || (badRtc && (nowMs - lastClockMs >= 1000))) {
-      lastClockMs = nowMs;
-      lastShownSec = rtcSec;
-      updateIdleClock();
-    } else if (!badRtc) {
-      lastClockMs = nowMs;
+    uint8_t mode = rtcFallbackActive ? 1 : (rtcTimeValid() ? 2 : 0);
+    if (mode == 1) {
+      // millis() backup: redraw when the second OR the 3.5 s DATE cycle changes
+      uint8_t cyc = cmosErrIdx();
+      if (rtcSec != lastShownSec || cyc != lastCmosErrIdx || mode != lastIdleMode) {
+        lastShownSec = rtcSec;
+        lastCmosErrIdx = cyc;
+        lastIdleMode = mode;
+        lastClockMs = nowMs;
+        updateIdleClock();
+      } else {
+        lastClockMs = nowMs;
+      }
+    } else if (mode == 0) {
+      // CMOS DEAD -> CHK LINE -> CHK BTR: redraw exactly when the 3.5 s
+      // cycle index changes (lastCmosErrIdx is armed to 0xFF while healthy,
+      // so the first error frame is drawn immediately).
+      uint8_t errIdx = cmosErrIdx();
+      if (errIdx != lastCmosErrIdx || mode != lastIdleMode) {
+        lastCmosErrIdx = errIdx;
+        lastIdleMode = mode;
+        lastClockMs = nowMs;
+        lastShownSec = rtcSec;
+        updateIdleClock();
+      } else {
+        lastClockMs = nowMs;
+      }
+    } else {
+      if (rtcSec != lastShownSec || mode != lastIdleMode) {
+        lastCmosErrIdx = 0xFF;  // re-arm the error/backup cycle for the next fault
+        lastShownSec = rtcSec;
+        lastIdleMode = mode;
+        lastClockMs = nowMs;
+        updateIdleClock();
+      } else {
+        lastCmosErrIdx = 0xFF;
+        lastClockMs = nowMs;
+      }
     }
   }
 }
